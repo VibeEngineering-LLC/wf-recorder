@@ -35,6 +35,7 @@ if sys.stderr is not None:
     sys.stderr.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import wf_safe  # noqa: E402
 import wf_pull_client as wpc  # noqa: E402  (Stitcher, get_csrf, list_segments, ...)
 
 DEF_HOST = "http://atomspectra.local"
@@ -55,6 +56,8 @@ class RecorderCore:
         self.host = host.rstrip("/")
         self.interval = interval
         self.stitcher = wpc.Stitcher(stitch_path)
+        self.gate = wf_safe.OrderGate()
+        self.lock = None          # замок файла, берётся в toggle() ДО открытия шва
         self.events = queue.Queue()
         self._stop = threading.Event()
         self._thread = None
@@ -120,6 +123,8 @@ class RecorderCore:
                 self.board = {}   # сбросить устаревший статус платы → UI покажет «нет связи»
             self.events.put(("status", None))
             self._stop.wait(self.interval)
+        if self.lock:
+            self.lock.release()
         self._log("остановлено")
         self.events.put(("status", None))
 
@@ -158,6 +163,9 @@ class RecorderCore:
             if gap is not None:
                 self._log(f"⚠ пауза платы перед {seg['name']}: {gap:+.0f} с")
             self._account_integrity(seg, diag)
+            if self.gate.stop_here(seg["name"], r):
+                self._log("… следующие сегменты — в другой проход, чтобы не нарушить порядок")
+                break
         # #DATA-7: проход, где плата отдала сегменты, а в шов не легло ни строки, —
         # аномалия, и раньше она выглядела как норма: diag=None у каждого сегмента,
         # _account_integrity выходил первой строкой, индикатор оставался зелёным.
@@ -349,7 +357,17 @@ class RecorderUI:
             interval = DEF_INTERVAL
         path = os.path.abspath(self.file_var.get())
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        self.core = RecorderCore(self.host_var.get(), path, interval)
+        lock = wf_safe.FileLock(path)
+        if not lock.acquire():
+            self._log_ui("⚠ этот файл уже пишет другая копия программы — Старт отменён")
+            return
+        try:
+            self.core = RecorderCore(self.host_var.get(), path, interval)
+        except Exception as e:
+            lock.release()
+            self._log_ui(f"⚠ не удалось открыть файл записи: {e}")
+            return
+        self.core.lock = lock
         self.core.start()
         self.btn.config(text="⏸ Стоп")
 

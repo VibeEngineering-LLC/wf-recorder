@@ -58,6 +58,10 @@ import urllib.error
 import zlib
 from array import array
 
+import wf_safe
+
+_cli_gate = wf_safe.OrderGate()   # #WF-ORDER для консольного режима
+
 if sys.stdout is not None:
     sys.stdout.reconfigure(encoding="utf-8")
 if sys.stderr is not None:
@@ -190,7 +194,13 @@ class Stitcher:
         self.state_path = path + ".state.json"
         self.temps_path = path + ".temps.csv"
 
+    def _mark_pending(self, size_before):
+        """#WF-ATOM: «приём начат»; упадём до записи расписки — recover откатит файл."""
+        self.state["pending"] = {"size_before": size_before}
+        self._save_state()
+
     def _load_state(self):
+        wf_safe.recover(self.path, self.state_path)
         path = self.path
         file_ok = os.path.exists(path) and os.path.getsize(path) >= 8
         if file_ok and os.path.exists(self.state_path):
@@ -385,6 +395,7 @@ class Stitcher:
         gap = None
         if not os.path.exists(self.path):
             # первый сегмент задаёт шапку файла (saved_rows=0 -> derive-from-size)
+            self._mark_pending(0)
             try:
                 with open(self.path, "wb") as f:
                     f.write(prefix)
@@ -417,6 +428,7 @@ class Stitcher:
             # огрызка и все смещения после перестанут быть кратны stride
             # (воспроизведено: 16 из 21 строки становятся нечитаемыми).
             pre_size = self._truncate_orphan_tail(stride, name)
+            self._mark_pending(pre_size)
             try:
                 with open(self.path, "ab") as f:
                     f.write(whole)
@@ -427,6 +439,7 @@ class Stitcher:
                     tf.truncate(pre_size)
                 raise
 
+        self.state.pop("pending", None)   # #WF-ATOM: данные и расписка пишутся одним save
         rec = {"b": len(blob), "d": seg_digest(blob)}
         if crc_bad:
             rec["crc_bad"] = True      # #DATA-8: переживает проход, см. ingest_crc_bad
@@ -734,6 +747,9 @@ def one_pass(host, out_dir, stitcher):
         else:
             failed += 1
             print(f"  ✗ {seg['name']}  {r}")
+        if stitcher and _cli_gate.stop_here(seg["name"], r):
+            print("  … следующие сегменты — в другой проход, чтобы не нарушить порядок")
+            break
     open_cnt = sum(1 for s in segs if not s.get("finalized"))
     tail = ""
     if stitcher:
@@ -776,6 +792,10 @@ def main():
     stitcher = None
     if not args.no_stitch:
         stitch_path = os.path.abspath(args.stitch or os.path.join(out_dir, "spectrogram.aswf"))
+        lock = wf_safe.FileLock(stitch_path)
+        if not lock.acquire():
+            print(f"этот файл уже пишет другая копия программы: {stitch_path}")
+            return 1
         stitcher = Stitcher(stitch_path)
         print(f"host={host}  шов={stitch_path}  interval={args.interval}s  once={args.once}")
     else:
