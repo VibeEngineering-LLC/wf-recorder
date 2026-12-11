@@ -37,6 +37,7 @@ if sys.stderr is not None:
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob  # noqa: E402
 import re  # noqa: E402
+import wf_chain
 import wf_safe  # noqa: E402
 import wf_extras as wfx  # noqa: E402
 import wf_pull_client as wpc  # noqa: E402  (Stitcher, get_csrf, list_segments, ...)
@@ -79,7 +80,8 @@ class RecorderCore:
 
     def _load_integrity(self):
         """#WF-STICKY: тревога по этому файлу переживает перезапуск программы."""
-        st = self.stitcher.state
+        # #WF-CHAIN: тревога могла записаться в файл-продолжение — суммируем всю запись
+        st = wf_chain.integrity_totals(self.stitcher.state, self.stitcher.path)
         self.crc_checked = st.get("crc_checked_total", 0)
         self.crc_bad = st.get("crc_bad_total", 0)
         self.crc_checked = max(self.crc_checked, self.crc_bad)   # state от версий до 0.5

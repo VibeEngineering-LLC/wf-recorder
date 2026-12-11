@@ -59,6 +59,7 @@ import zlib
 from array import array
 
 import copy
+import wf_chain
 import wf_safe
 
 _cli_gate = wf_safe.OrderGate()   # #WF-ORDER для консольного режима
@@ -377,8 +378,10 @@ class Stitcher:
         # #DATA-1b: разрыв глобального seg_seq -> потеря сегмента (кольцо стёрло).
         seq_gap = None
         seq = hdr.get("seg_seq")
+        # #WF-CHAIN: хвост цепочки может лежать в файле-продолжении, а не в открытом
+        anchor = wf_chain.chain_anchor(self.state, self.path)
         if seq is not None:
-            last_seq = self.state.get("last_seg_seq")
+            last_seq = anchor.get("last_seg_seq")
             if last_seq is not None:
                 seq_gap = seq - last_seq - 1   # 0 = непрерывно, >0 = пропуск, <0 = дубль/реордер
 
@@ -386,8 +389,8 @@ class Stitcher:
         # total_at_open текущего − total_at_open предыдущего; сверяем с Σ bins пред.
         recon = None
         tao = hdr.get("total_at_open")
-        last_tao = self.state.get("last_total_at_open")
-        last_sum = self.state.get("last_sum_bins")
+        last_tao = anchor.get("last_total_at_open")
+        last_sum = anchor.get("last_sum_bins")
         # только для непрерывной цепочки (seq_gap==0): при пропуске дельта охватывает
         # и стёртые сегменты, сравнивать с одним Σ bins некорректно.
         if tao is not None and last_tao is not None and last_sum is not None \
@@ -451,7 +454,8 @@ class Stitcher:
             # = его started_at + его длительность). started_at < 1e9 = часы платы
             # ещё не синхронизированы SNTP (наблюдался started_at=1) — не сравниваем.
             seg_start = hdr.get("started_at")
-            last_end = self.state.get("last_end")
+            # якорь взят до возможной ротации: у файла-продолжения мог быть более старый конец
+            last_end = anchor.get("last_end")
             if last_end and seg_start and seg_start > 1e9 and last_end > 1e9:
                 delta = seg_start - last_end
                 if abs(delta) > 2 * max(hdr.get("interval_sec", 60), 60):
@@ -474,6 +478,8 @@ class Stitcher:
                 raise
 
         self.state.pop("pending", None)   # #WF-ATOM: данные и расписка пишутся одним save
+        # #WF-CHAIN: порядковый номер приёма по всей цепочке — по нему ищется свежий файл
+        self.state["chain_n"] = int(anchor.get("chain_n") or 0) + 1
         rec = {"b": len(blob), "d": seg_digest(blob)}
         if crc_bad:
             rec["crc_bad"] = True      # #DATA-8: переживает проход, см. ingest_crc_bad
