@@ -35,7 +35,9 @@ if sys.stderr is not None:
     sys.stderr.reconfigure(encoding="utf-8")
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import glob  # noqa: E402
 import wf_safe  # noqa: E402
+import wf_extras as wfx  # noqa: E402
 import wf_pull_client as wpc  # noqa: E402  (Stitcher, get_csrf, list_segments, ...)
 
 DEF_HOST = "http://atomspectra.local"
@@ -241,7 +243,8 @@ class RecorderUI:
         row.pack(fill="x")
         ttk.Label(row, text="Плата:").pack(side="left")
         self.host_var = tk.StringVar(value=args.host)
-        ttk.Entry(row, textvariable=self.host_var, width=28).pack(side="left", padx=4)
+        self.host_box = ttk.Combobox(row, textvariable=self.host_var, width=28)
+        self.host_box.pack(side="left", padx=4)
         ttk.Label(row, text="Опрос, с:").pack(side="left", padx=(12, 0))
         self.int_var = tk.StringVar(value=str(args.interval))
         ttk.Entry(row, textvariable=self.int_var, width=5).pack(side="left", padx=4)
@@ -284,6 +287,21 @@ class RecorderUI:
             "Версия: " + VERSION + "\n\nMIT © VibeEngineering LLC"))
 
         self.core = None
+        wfx.attach(self, row, row3, os.path.abspath(__file__))
+        # после обновления программы автозапуск должен указывать на новый exe
+        if getattr(sys, "frozen", False) and wfx.autostart_enabled():
+            try:
+                wfx.set_autostart(True, wfx.launch_command(os.path.abspath(__file__)))
+            except OSError as e:
+                self._log_ui(f"⚠ не удалось обновить автозапуск: {e}")
+        icon = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
+                            "wf_recorder.ico")
+        if os.path.exists(icon):
+            try:
+                root.iconbitmap(default=icon)
+            except tk.TclError:
+                pass
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(300, self.tick)
         if args.autostart:
             self.toggle()
@@ -291,6 +309,13 @@ class RecorderUI:
             self.root.after(args.exit_after * 1000, self.root.destroy)
 
     # -------------------------------------------------------------- действия
+    def on_close(self):
+        if self.core and self.core.running:
+            if not messagebox.askyesno("Выход", "Идёт запись. Остановить и закрыть программу?"):
+                return
+            self.core.stop(timeout=10.0)
+        self.root.destroy()
+
     def pick_file(self):
         p = filedialog.asksaveasfilename(
             defaultextension=".aswf", filetypes=[("AtomSpectra waterfall", "*.aswf")],
@@ -300,32 +325,39 @@ class RecorderUI:
             self.file_var.set(p)
 
     def new_file(self):
-        """Начать запись в новый/очищенный файл (останавливает текущую запись,
-        стирает файл+state.json+temps.csv по выбранному пути, если есть)."""
+        """Начать запись в новый файл. Прежние данные под этим именем не стираются,
+        а переименовываются."""
         if self.core and self.core.running:
-            self.core.stop()
+            if not self.core.stop(timeout=10.0):
+                self._log_ui("⚠ запись ещё не остановилась — повторите через несколько секунд")
+                return
             self.btn.config(text="▶ Старт")
         p = filedialog.asksaveasfilename(
             title="Новый файл спектрограммы",
             defaultextension=".aswf", filetypes=[("AtomSpectra waterfall", "*.aswf")],
-            initialfile=os.path.basename(self.file_var.get()),
+            initialfile=wfx.dated_name(),
             initialdir=os.path.dirname(self.file_var.get()) or ".")
         if not p:
             return
-        for suffix in ("", ".state.json", ".temps.csv"):
-            fp = p + suffix
-            if os.path.exists(fp):
-                try:
-                    os.remove(fp)
-                except OSError as e:
-                    messagebox.showerror("Новый файл", f"Не удалось удалить {fp}:\n{e}")
-                    return
+        lock = wf_safe.FileLock(p)
+        if not lock.acquire():
+            messagebox.showerror("Новый файл", "Этот файл уже пишет другая копия программы.")
+            return
+        try:
+            moved = set_aside_recording(p)
+        except OSError as e:
+            messagebox.showerror("Новый файл", f"Не удалось переименовать старые данные:\n{e}")
+            return
+        finally:
+            lock.release()
+        for dst in moved:
+            self._log_ui("прежние данные сохранены: " + dst)
         self.file_var.set(p)
         self.core = None
         self.stats.config(text="")
         self.log.config(state="normal")
         self.log.insert("end", time.strftime("%H:%M:%S")
-                        + f"  новый файл: {p} (старые данные/state очищены, жми Старт)\n")
+                        + f"  новый файл: {p} (жми Старт)\n")
         self.log.see("end")
         self.log.config(state="disabled")
 
@@ -384,6 +416,7 @@ class RecorderUI:
             self._log_ui(f"⚠ не удалось открыть файл записи: {e}")
             return
         self.core.lock = lock
+        wfx.save_settings(self.host_var.get(), path, interval)
         self.core.start()
         self.btn.config(text="⏸ Стоп")
 
@@ -440,6 +473,20 @@ class RecorderUI:
             self.state_lbl.config(text="остановлено", foreground="gray")
 
 
+def set_aside_recording(path):
+    """Переименовать прежнюю запись под этим именем: файл, state, temps и файлы-продолжения
+    (<имя>__*.aswf). Ничего не удаляет. Возвращает список новых имён."""
+    root, ext = os.path.splitext(path)
+    mains = [path] + sorted(glob.glob(glob.escape(root) + "__*" + glob.escape(ext)))
+    moved = []
+    for main_file in mains:
+        for suffix in ("", ".state.json", ".temps.csv"):
+            fp = main_file + suffix
+            if os.path.exists(fp):
+                moved.append(wf_safe.quarantine(fp))
+    return moved
+
+
 def _default_output_path():
     """Дефолтный путь для .aswf. При запуске из .py — рядом в ../received/;
     при frozen exe (PyInstaller) — в подкаталоге received/ рядом с exe."""
@@ -453,10 +500,11 @@ def _default_output_path():
 def main():
     ap = argparse.ArgumentParser(description=VERSION_LINE + " — рекордер спектрограмм AtomSpectra")
     ap.add_argument("--version", action="version", version=VERSION_LINE)
-    default_out = _default_output_path()
-    ap.add_argument("--host", default=DEF_HOST)
+    saved = wfx.load_settings()
+    default_out = saved.get("stitch") or wfx.dated_path(os.path.dirname(_default_output_path()))
+    ap.add_argument("--host", default=saved.get("host") or DEF_HOST)
     ap.add_argument("--stitch", default=default_out)
-    ap.add_argument("--interval", type=int, default=DEF_INTERVAL)
+    ap.add_argument("--interval", type=int, default=saved.get("interval") or DEF_INTERVAL)
     ap.add_argument("--autostart", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--exit-after", type=int, default=0, help=argparse.SUPPRESS)
     args = ap.parse_args()
