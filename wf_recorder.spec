@@ -23,24 +23,19 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name=_EXE_NAME,
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,
-    icon='wf_recorder.ico',
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
+# #WF-AV: onedir (без распаковки во %TEMP%), без UPX, с паспортом версии - меньше ложных срабатываний антивируса.
+from PyInstaller.utils.win32.versioninfo import (VSVersionInfo, FixedFileInfo, StringFileInfo,
+    StringTable, StringStruct, VarFileInfo, VarStruct)
+_t = tuple(int(x) for x in (_v.__version__.split('.') + ['0'] * 4)[:4])
+_VER = VSVersionInfo(ffi=FixedFileInfo(filevers=_t, prodvers=_t),
+    kids=[StringFileInfo([StringTable('041904B0', [
+        StringStruct('CompanyName', 'VibeEngineering-LLC'),
+        StringStruct('FileDescription', 'wf-recorder: AtomSpectra waterfall recorder'),
+        StringStruct('FileVersion', _v.__version__), StringStruct('ProductName', 'wf-recorder'),
+        StringStruct('ProductVersion', _v.__version__), StringStruct('OriginalFilename', _EXE_NAME + '.exe')])]),
+        VarFileInfo([VarStruct('Translation', [0x0419, 1200])])])
+
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name=_EXE_NAME, debug=False,
+    bootloader_ignore_signals=False, strip=False, upx=False, console=False,
+    icon='wf_recorder.ico', version=_VER, disable_windowed_traceback=False)
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name=_EXE_NAME)
