@@ -26,7 +26,7 @@ def normalize(led):
 
 
 def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_row, rows_lost_before=None,
-              stored_ok=None):
+              stored_ok=None, hdr_session=None):
     """Обработка строк: дубли, конфликты, перестановки, разрывы, часы. Возвращает (new_led, report)."""
     new_led = normalize(led)
     keep = []
@@ -37,9 +37,12 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
     repairs = 0
     reorders = 0
     missing_new = 0
+    missing_delta = 0
     board_lost_new = 0
     clock_back = 0
     clock_warned = False
+    foreign = 0
+    foreign_warned = False
     sessions = new_led["sessions"]
     prev_clock = {}  # key -> (timestamp, flags) последней нормальной строки
 
@@ -65,6 +68,16 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
     for i in range(len(metas)):
         m = metas[i]
 
+        # Чужая сессия — проходит обычный путь ведомости
+        is_foreign = (hdr_session is not None and m.get("rec_session") is not None and m["rec_session"] != hdr_session)
+        if is_foreign:
+            foreign += 1
+            if not foreign_warned:
+                warnings.append(
+                    f"строка {i}: rec_session {m['rec_session']} не равен шапке {hdr_session} — не учтена в ведомости"
+                )
+                foreign_warned = True
+
         # Быстрое сохранение без учёта в ведомости
         if crc_ok[i] is False or m.get("rec_session") is None or m.get("row_seq") is None:
             idx = file_rows_now + len(keep)
@@ -77,23 +90,44 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
         flags = m["row_flags"] or 0
 
         if key not in sessions:
-            sessions[key] = {"last": -1, "missing": 0, "board_lost": 0, "ranges": []}
+            if is_foreign:
+                sessions[key] = {"last": q - 1, "missing": 0, "board_lost": 0, "ranges": []}
+            else:
+                sessions[key] = {"last": -1, "missing": 0, "board_lost": 0, "ranges": []}
+                sess = sessions[key]
+                if q > 0:
+                    if flags & (1 << BIT_SESSION_FIRST):
+                        sess["board_lost"] += q
+                        board_lost_new += q
+                        warnings.append(
+                            f"сессия {key}: первая полученная строка row_seq={q}, "
+                            f"{q} строк сессии не получено (плата не записала)"
+                        )
+                    elif flags & (1 << BIT_GAP_BEFORE):
+                        if i == 0 and isinstance(rows_lost_before, int):
+                            bl = min(q, rows_lost_before)
+                        else:
+                            bl = q
+                        sess["board_lost"] += bl
+                        board_lost_new += bl
+                        rem = q - bl
+                        if rem > 0:
+                            sess["missing"] += rem
+                            missing_new += rem
+                            missing_delta += rem
+                        warnings.append(
+                            f"сессия {key}: первая полученная строка row_seq={q}, "
+                            f"{q} строк сессии не получено (плата не записала)"
+                        )
+                    else:
+                        sess["missing"] += q
+                        missing_new += q
+                        missing_delta += q
+                        warnings.append(
+                            f"сессия {key}: первая полученная строка row_seq={q}, "
+                            f"{q} строк сессии не получено"
+                        )
             sess = sessions[key]
-            if q > 0:
-                if (flags & (1 << BIT_SESSION_FIRST)) or (flags & (1 << BIT_GAP_BEFORE)):
-                    sess["board_lost"] += q
-                    board_lost_new += q
-                    warnings.append(
-                        f"сессия {key}: первая полученная строка row_seq={q}, "
-                        f"{q} строк сессии не получено (плата не записала)"
-                    )
-                else:
-                    sess["missing"] += q
-                    missing_new += q
-                    warnings.append(
-                        f"сессия {key}: первая полученная строка row_seq={q}, "
-                        f"{q} строк сессии не получено"
-                    )
         else:
             sess = sessions[key]
             L = sess["last"]
@@ -103,11 +137,21 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
             elif q > L + 1:
                 gap = q - L - 1
                 if flags & (1 << BIT_GAP_BEFORE):
-                    sess["board_lost"] += gap
-                    board_lost_new += gap
+                    if i == 0 and isinstance(rows_lost_before, int):
+                        bl = min(gap, rows_lost_before)
+                    else:
+                        bl = gap
+                    sess["board_lost"] += bl
+                    board_lost_new += bl
+                    rem = gap - bl
+                    if rem > 0:
+                        sess["missing"] += rem
+                        missing_new += rem
+                        missing_delta += rem
                 else:
                     sess["missing"] += gap
                     missing_new += gap
+                    missing_delta += gap
                 warnings.append(f"сессия {key}: разрыв row_seq {L}→{q}, не хватает {gap}")
                 if i == 0 and rows_lost_before is not None and gap < rows_lost_before:
                     warnings.append(f"сессия {key}: разрыв {gap} меньше rows_lost_before={rows_lost_before}")
@@ -134,6 +178,7 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
                         idx = file_rows_now + len(keep)
                         keep.append(i)
                         pending[idx] = rows[i]
+                        sess["ranges"].insert(0, [q, q, idx, file_name])
                         warnings.append(
                             f"сессия {key} row_seq {q}: конфликт — тот же ключ, другое содержимое; сохранены обе"
                         )
@@ -142,8 +187,7 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
                     reorders += 1
                     if sess["missing"] > 0:
                         sess["missing"] -= 1
-                        if missing_new > 0:
-                            missing_new -= 1
+                        missing_delta -= 1
                     idx = file_rows_now + len(keep)
                     keep.append(i)
                     pending[idx] = rows[i]
@@ -188,14 +232,13 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
         "conflicts": conflicts,
         "repairs": repairs,
         "reorders": reorders,
-        "missing": missing_new,
+        "missing": missing_delta,
         "board_lost": board_lost_new,
         "clock_back": clock_back,
+        "foreign": foreign,
         "warnings": warnings,
     }
     return new_led, report
-
-
 def chain_check(hdr, last_seg_seq):
     """Проверка цепочки сегментов по заголовку v6."""
     result = {

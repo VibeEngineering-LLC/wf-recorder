@@ -287,7 +287,7 @@ def baseline_b64(blob, info):
 
 def is_v6(hdr):
     """Проверить, является ли шапка форматом v6."""
-    return has_field(hdr, "row_seq") or "kind" in hdr
+    return has_field(hdr, "row_seq") or "kind" in hdr or "hdr_crc32" in hdr or "rec_session" in hdr   # #V6-D4
 
 
 def layout(channels):

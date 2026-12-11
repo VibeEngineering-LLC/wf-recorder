@@ -499,8 +499,7 @@ def test_n4_tseluyu_kopiyu_po_prezhnemu_schitaem_dublem(tmp_path):
     st2 = wpc.Stitcher(p)
     n, gap, diag = st2.append_segment("A2", blob)
 
-    assert diag["v6"]["repairs"] == 0
-    assert diag["v6"]["dups"] == 3
+    assert diag["v6"] is None   # #V6-D9: повтор того же seg_seq+hdr_crc32 под другим именем — без пересчёта
     assert n == 0
     assert file_rows(p) == 3
 
@@ -587,3 +586,269 @@ def test_d3_hdr_crc_ishetsya_vnutri_obekta():
     assert ok0 is True
     blob[8 + hlen - 40: 8 + hlen] = b',"hdr_crc32":0'.ljust(40)
     assert wf_v6.hdr_crc_check(bytes(blob), hlen, info["hdr"]) is True
+
+
+def _m(rs, q, fl=0, ts=1000):
+    return {"rec_session": rs, "row_seq": q, "row_flags": fl, "timestamp": ts, "duration": 60}
+
+
+def test_d4_is_v6_po_hdr_crc32():
+    assert wf_v6.is_v6({"hdr_crc32": 1}) is True
+    assert wf_v6.is_v6({"rec_session": 3}) is True
+    assert wf_v6.is_v6({"version": 5}) is False
+
+
+def test_d5_row_stride_ne_ravno_crc_plus_4(tmp_path):
+    blob = wf_v6.build_segment(rows_n(1))
+    hdr, _, _ = wpc.parse_aswf(blob, "t")
+    st = wpc.Stitcher(rec(tmp_path))
+    assert st._v6_prepare("t", blob, hdr, hdr["row_stride"]) is not None
+    with pytest.raises(ValueError):
+        st._v6_prepare("t", blob, hdr, hdr["row_stride"] + 2)
+
+
+def test_d6_chuzhaya_sessiya_ne_dayet_lozhnyh_poter():
+    metas = [_m(7, 0), _m(9, 5), _m(7, 1)]
+    _, rep = wf_ledger.plan_rows(
+        wf_ledger.empty_ledger(), metas, [True] * 3, [b"x"] * 3,
+        lambda b: b, "f", 0, lambda fn, i: None, hdr_session=7,
+    )
+    assert rep["foreign"] == 1
+    assert rep["missing"] == 0
+    assert rep["board_lost"] == 0
+    assert rep["keep"] == [0, 1, 2]
+    _, rep2 = wf_ledger.plan_rows(
+        wf_ledger.empty_ledger(), metas, [True] * 3, [b"x"] * 3,
+        lambda b: b, "f", 0, lambda fn, i: None,
+    )
+    assert rep2["missing"] == 5
+
+
+def test_d10_bit4_razbivka_poter():
+    _, rep = wf_ledger.plan_rows(
+        wf_ledger.empty_ledger(), [_m(7, 5, fl=1 << 4)], [True], [b"x"],
+        lambda b: b, "f", 0, lambda fn, i: None, rows_lost_before=2,
+    )
+    assert rep["board_lost"] == 2
+    assert rep["missing"] == 3
+
+    _, rep = wf_ledger.plan_rows(
+        wf_ledger.empty_ledger(), [_m(7, 5, fl=1 << 5)], [True], [b"x"],
+        lambda b: b, "f", 0, lambda fn, i: None, rows_lost_before=2,
+    )
+    assert rep["board_lost"] == 5
+    assert rep["missing"] == 0
+
+    _, rep = wf_ledger.plan_rows(
+        wf_ledger.empty_ledger(), [_m(7, 5)], [True], [b"x"],
+        lambda b: b, "f", 0, lambda fn, i: None, rows_lost_before=2,
+    )
+    assert rep["board_lost"] == 0
+    assert rep["missing"] == 5
+
+
+def test_d11_razryv_delitsya_po_rows_lost_before():
+    led, _ = wf_ledger.plan_rows(
+        wf_ledger.empty_ledger(),
+        [_m(7, 0), _m(7, 1), _m(7, 2), _m(7, 3)],
+        [True] * 4, [b"x"] * 4,
+        lambda b: b, "f", 0, lambda fn, i: None,
+    )
+    _, rep = wf_ledger.plan_rows(
+        led, [_m(7, 10, fl=1 << 4)], [True], [b"x"],
+        lambda b: b, "f", 0, lambda fn, i: None, rows_lost_before=2,
+    )
+    assert rep["board_lost"] == 2
+    assert rep["missing"] == 4
+
+    led2, _ = wf_ledger.plan_rows(
+        wf_ledger.empty_ledger(),
+        [_m(7, 0), _m(7, 1), _m(7, 2), _m(7, 3)],
+        [True] * 4, [b"x"] * 4,
+        lambda b: b, "f", 0, lambda fn, i: None,
+    )
+    _, rep2 = wf_ledger.plan_rows(
+        led2, [_m(7, 10)], [True], [b"x"],
+        lambda b: b, "f", 0, lambda fn, i: None, rows_lost_before=2,
+    )
+    assert rep2["board_lost"] == 0
+    assert rep2["missing"] == 6
+
+
+def test_d8_confirm_update_v_jsonl(tmp_path):
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    st.append_segment("A", wf_v6.build_segment(rows_n(2), seg_seq=1))
+    st.append_segment("B", wf_v6.build_segment(
+        rows_n(2, base=10), seg_seq=2, row_seq_first=2,
+        extra_hdr={"prev_seg_seq": 1, "prev_fin_err": 4},
+    ))
+    with open(st._jsonl_path()) as f:
+        records = [json.loads(l) for l in f if l.strip()]
+    assert any(
+        r.get("kind") == "confirm_update"
+        and r.get("seg_seq") == 1
+        and r.get("confirmed") is False
+        and r.get("by_seg_seq") == 2
+        for r in records
+    )
+
+    c = tmp_path / "c"
+    c.mkdir()
+    p2 = rec(c)
+    st2 = wpc.Stitcher(p2)
+    st2.append_segment("A", wf_v6.build_segment(rows_n(2), seg_seq=1))
+    st2.append_segment("B", wf_v6.build_segment(
+        rows_n(2, base=10), seg_seq=2, row_seq_first=2,
+        extra_hdr={"prev_seg_seq": 1, "prev_fin_err": 0},
+    ))
+    with open(st2._jsonl_path()) as f:
+        records2 = [json.loads(l) for l in f if l.strip()]
+    assert not any(r.get("kind") == "confirm_update" for r in records2)
+
+
+def test_d9_povtor_pod_drugim_imenem_bez_schetchikov(tmp_path):
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    blob_a = wf_v6.build_segment(rows_n(2), seg_seq=1)
+    blob_b = wf_v6.build_segment(
+        rows_n(2, base=10), seg_seq=2, row_seq_first=2,
+        extra_hdr={"prev_seg_seq": 1, "prev_fin_err": 1},
+    )
+    st.append_segment("A", blob_a)
+    st.append_segment("B", blob_b)
+    u = st.state.get("unconfirmed_total", 0)
+    sb = st.state.get("seq_back_total", 0)
+    with open(st._jsonl_path()) as f:
+        n_lines = sum(1 for l in f if l.strip())
+
+    n, gap, diag = wpc.Stitcher(p).append_segment("B_copy", blob_b)
+    assert n == 0
+
+    st_re = wpc.Stitcher(p)
+    assert st_re.state.get("unconfirmed_total", 0) == u
+    assert st_re.state.get("seq_back_total", 0) == sb
+    with open(st_re._jsonl_path()) as f:
+        n_lines2 = sum(1 for l in f if l.strip())
+    assert n_lines2 == n_lines
+    assert file_rows(p) == 4
+
+
+@pytest.mark.parametrize("bit", [15, 2, 12, None])
+def test_d13_recon_ne_schitaetsya_posle_bita_15(tmp_path, bit):
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    flags_a = [1 << bit, 0] if bit is not None else None
+    blobA = wf_v6.build_segment(
+        rows_n(2), seg_seq=1, flags=flags_a, extra_hdr={"total_at_open": 100},
+    )
+    blobB = wf_v6.build_segment(
+        rows_n(2, base=10), seg_seq=2, row_seq_first=2,
+        extra_hdr={"total_at_open": 5000, "prev_seg_seq": 1, "prev_fin_err": 0},
+    )
+    st.append_segment("A", blobA)
+    n, gap, diag = st.append_segment("B", blobB)
+    if bit is not None:
+        assert diag["recon"] is None
+    else:
+        assert diag["recon"] is not None
+
+
+def test_d_real_v6_segmenty_s_platy(tmp_path):
+    import os
+    import glob
+    d = os.environ.get("WF_V6_SEGMENTS_DIR")
+    if d is None:
+        pytest.skip("WF_V6_SEGMENTS_DIR not set")
+    files = []
+    for fp in sorted(glob.glob(os.path.join(d, "seg_*.aswf"))):
+        with open(fp, "rb") as f:
+            data = f.read()
+        try:
+            hdr = wf_v6.parse_header(data)["hdr"]
+        except Exception:
+            continue
+        if hdr.get("version") == 6:
+            files.append(fp)
+    if not files:
+        pytest.skip("no v6 segments found")
+    st = wpc.Stitcher(rec(tmp_path))
+    for fp in files:
+        name = os.path.basename(fp)
+        with open(fp, "rb") as f:
+            blob = f.read()
+        n, gap, diag = st.append_segment(name, blob)
+        assert diag["v6"]["confirmed"] is True
+        assert diag["v6"]["missing"] == 0
+        assert diag["v6"]["board_lost"] == 0
+        assert diag["v6"]["conflicts"] == 0
+
+
+def test_f5_chuzhaya_stroka_povtor_eto_dubl():
+    store = {}
+    read_row = lambda fn, i: store.get(i)
+    led = wf_ledger.empty_ledger()
+    led, rep = wf_ledger.plan_rows(
+        led, [_m(9, 5)], [True], [b"A"], lambda b: b, "f", 0, read_row, hdr_session=7,
+    )
+    assert rep["foreign"] == 1
+    assert rep["missing"] == 0
+    assert rep["keep"] == [0]
+    store[0] = b"A"
+    led, rep = wf_ledger.plan_rows(
+        led, [_m(9, 5)], [True], [b"A"], lambda b: b, "f", 1, read_row, hdr_session=7,
+    )
+    assert rep["dups"] == 1
+    assert rep["keep"] == []
+    assert rep["foreign"] == 1
+
+
+def test_f7_konflikt_povtor_eto_dubl():
+    store = {0: b"A"}
+    read_row = lambda fn, i: store.get(i)
+    led = wf_ledger.empty_ledger()
+    led, rep = wf_ledger.plan_rows(
+        led, [_m(7, 0)], [True], [b"A"], lambda b: b, "f", 1, read_row, hdr_session=7,
+    )
+    led, rep = wf_ledger.plan_rows(
+        led, [_m(7, 0)], [True], [b"B"], lambda b: b, "f", 1, read_row, hdr_session=7,
+    )
+    assert rep["conflicts"] == 1
+    assert rep["keep"] == [0]
+    store[1] = b"B"
+    led, rep = wf_ledger.plan_rows(
+        led, [_m(7, 0)], [True], [b"B"], lambda b: b, "f", 2, read_row, hdr_session=7,
+    )
+    assert rep["conflicts"] == 0
+    assert rep["dups"] == 1
+    assert rep["keep"] == []
+
+
+def test_f1_perestanovka_snimaet_missing(tmp_path):
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    s0 = wf_v6.build_segment(rows_n(2, base=0), seg_seq=1, row_seq_first=0)
+    s1 = wf_v6.build_segment(rows_n(2, base=2), seg_seq=2, row_seq_first=2)
+    s2 = wf_v6.build_segment(rows_n(2, base=4), seg_seq=3, row_seq_first=4)
+    st.append_segment("S0", s0)
+    st.append_segment("S2", s2)
+    assert st.state.get("rows_missing_total", 0) == 2
+    st.append_segment("S1", s1)
+    assert st.state.get("rows_missing_total", 0) == 0
+
+
+def test_f5_segment_s_chuzhoi_strokoi_ne_derzhitsya_vechno(tmp_path):
+    import struct
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    blob = bytearray(wf_v6.build_segment(rows_n(2), seg_seq=1))
+    info = wf_v6.parse_header(bytes(blob))
+    S = info["hdr"]["row_stride"]
+    P = info["P"]
+    off = wf_v6.field_offsets(info["hdr"])["rec_session"]
+    struct.pack_into("<I", blob, P + S + off, 99)
+    crc_off = wf_v6.field_offsets(info["hdr"])["crc32"]
+    row = bytes(blob[P + S : P + 2 * S])
+    struct.pack_into("<I", blob, P + S + crc_off, wf_v6.crc32(row[:crc_off]))
+    st.append_segment("A", bytes(blob))
+    assert st._confirmed_intact("A", bytes(blob)) is True

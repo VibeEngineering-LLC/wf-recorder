@@ -378,6 +378,9 @@ class Stitcher:
         ch = hdr["channels"]
         stride = hdr.get("row_stride", ch * 2)
         v6 = self._v6_prepare(name, blob, hdr, stride)   # None для v5
+        if v6 is not None and [hdr.get("seg_seq"), hdr.get("hdr_crc32")] in (self.state.get("v6_seen") or []) \
+                and self._confirmed_intact(name, blob):   # #V6-D9: повтор под другим именем — без счётчиков
+            return 0, None, {"crc_bad": 0, "crc_checked": 0, "seq_gap": None, "recon": None, "v6": None}
         whole, n_rows, dur = payload_rows_durs(payload, stride, name, hdr, tail_ok=v6 is not None)
 
         crc_bad, crc_checked, sum_bins = verify_rows(whole, stride, n_rows, hdr, name)
@@ -403,7 +406,8 @@ class Stitcher:
         # только для непрерывной цепочки (seq_gap==0): при пропуске дельта охватывает
         # и стёртые сегменты, сравнивать с одним Σ bins некорректно.
         if tao is not None and last_tao is not None and last_sum is not None \
-                and (seq_gap == 0 or seq_gap is None):
+                and not self.state.get("last_recon_bad") \
+                and (seq_gap == 0 or seq_gap is None):   # #V6-D13: биты 15/2/12 делают сверку недостоверной
             device_delta = tao - last_tao
             recon = (device_delta, last_sum, device_delta - last_sum)
 
@@ -597,6 +601,9 @@ class Stitcher:
         hc = wf_v6.hdr_crc_check(blob, info["hlen"], info["hdr"])
         if hc is False:
             raise ValueError(f"{name}: hdr_crc32 шапки не сходится — шапка повреждена, сегмент оставлен на плате")
+        off = wf_v6.field_offsets(info["hdr"]).get("crc32")   # #V6-D5
+        if off is not None and (stride != off + 4 or stride <= 64):
+            raise ValueError(f"{name}: row_stride {stride} != смещение crc32 {off} + 4 или <= 64 — сегмент оставлен на плате")
         bc = wf_v6.baseline_crc_check(blob, info["hdr"], info["hlen"], info["P"])
         if bc is False:
             raise ValueError(f"{name}: baseline_crc32 не сходится — baseline повреждён, сегмент оставлен на плате")
@@ -660,7 +667,10 @@ class Stitcher:
             lambda fn, i: self._read_stored_row(fn, i, stride),
             ctx["hdr"].get("rows_lost_before"),
             stored_ok=lambda r: wf_v6.row_crc_ok(r, ctx["hdr"]),
+            hdr_session=ctx["hdr"].get("rec_session"),   # #V6-D6
         )
+        if rep.get("foreign"):
+            print(f"  ⚠ #V6-D6: строк с чужим rec_session: {rep['foreign']} — не учтены в ведомости")
         if rep["repairs"]:
             print(f"  ✗ #V6-N4: строк с битым CRC на диске: {rep['repairs']} — дописаны целые копии")
         for w in rep["warnings"]:
@@ -695,18 +705,27 @@ class Stitcher:
             sessions.append(rs)
         rec = wf_v6.jsonl_record(name, blob, ctx["info"], ctx["tinfo"], ctx["confirmed"], ctx["file_rows_now"], rows_written, b64)
         line = json.dumps(rec, ensure_ascii=False) + "\n"
+        cc0 = ctx.get("chain") or {}
+        if cc0.get("unconfirmed_prev"):   # #V6-D8: итог подтверждения предыдущего сегмента — append-only уточнением
+            upd = {"kind": "confirm_update", "seg_seq": ctx["hdr"].get("prev_seg_seq"), "confirmed": False,
+                   "prev_fin_err": ctx["hdr"].get("prev_fin_err"), "by_seg_seq": ctx["hdr"].get("seg_seq")}
+            line += json.dumps(upd, ensure_ascii=False) + "\n"
         jp = self._jsonl_path()
         with open(jp, "a", encoding="utf-8", newline="\n") as f:
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
         self.state["bl_sessions"] = sessions[-256:]
+        seen = list(self.state.get("v6_seen") or [])   # #V6-D9
+        seen.append([ctx["hdr"].get("seg_seq"), ctx["hdr"].get("hdr_crc32")])
+        self.state["v6_seen"] = seen[-256:]
+        self.state["last_recon_bad"] = any(((m.get("row_flags") or 0) & 0x9004) for m in ctx.get("metas") or [])   # #V6-D13
         self.state["v6"] = ctx["led"]
         rep = ctx["rep"]
         for key, val in (("rows_missing_total", rep["missing"]), ("rows_board_lost_total", rep["board_lost"]),
                          ("row_dups_total", rep["dups"]), ("row_conflicts_total", rep["conflicts"]),
                          ("row_reorders_total", rep["reorders"])):
-            self.state[key] = int(self.state.get(key, 0)) + val
+            self.state[key] = max(0, int(self.state.get(key, 0)) + val)   # missing может уменьшаться при перестановке
         cc = ctx.get("chain") or {}
         if cc.get("unconfirmed_prev"):
             self.state["unconfirmed_total"] = int(self.state.get("unconfirmed_total", 0)) + 1
