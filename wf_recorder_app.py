@@ -87,7 +87,11 @@ class RecorderCore:
         self.crc_checked = max(self.crc_checked, self.crc_bad)   # state от версий до 0.5
         self.seg_gaps = st.get("seg_gaps_total", 0)
         self.seq_back = st.get("seq_back_total", 0)
-        self.integrity_ok = not (self.crc_bad or self.seg_gaps or self.seq_back)
+        # v6: потери и конфликты строк по (rec_session, row_seq), п. 9.4
+        self.rows_lost = st.get("rows_missing_total", 0) + st.get("rows_board_lost_total", 0)
+        self.row_conflicts = st.get("row_conflicts_total", 0)
+        self.integrity_ok = not (self.crc_bad or self.seg_gaps or self.seq_back
+                                 or self.rows_lost or self.row_conflicts)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -231,6 +235,20 @@ class RecorderCore:
             # (< пуассон-шума). Вердикт целостности = CRC32 + seq + фикс-размер;
             # входная потеря детектор→плата = счётчик hist_drop платы.
             self._log(f"  recon (справочно): прибор Δ={dev}, Σbins={sb}, d={d:+d}")
+
+        v6 = diag.get("v6")
+        if v6:
+            lost = v6["missing"] + v6["board_lost"]
+            if lost or v6["conflicts"]:
+                self.rows_lost = getattr(self, "rows_lost", 0) + lost
+                self.row_conflicts = getattr(self, "row_conflicts", 0) + v6["conflicts"]
+                self.integrity_ok = False
+                self._log(f"  ✗ v6: не получено строк {v6['missing']}, потеряно платой "
+                          f"{v6['board_lost']}, конфликтов {v6['conflicts']}")
+            if v6["dups"]:
+                self._log(f"  v6: дублей строк {v6['dups']} — не записаны повторно")
+            if not v6["confirmed"]:
+                self._log(f"  ⚠ {seg['name']}: сегмент неподтверждён (нет верного трейлера), строки под CRC")
 
 
 class RecorderUI:

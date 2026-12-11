@@ -60,7 +60,9 @@ from array import array
 
 import copy
 import wf_chain
+import wf_ledger
 import wf_safe
+import wf_v6
 
 _cli_gate = wf_safe.OrderGate()   # #WF-ORDER для консольного режима
 
@@ -120,7 +122,7 @@ def parse_aswf(blob, name):
     return hdr, blob[:payload_off], blob[payload_off:]
 
 
-def payload_rows_durs(payload, stride, name, hdr=None):
+def payload_rows_durs(payload, stride, name, hdr=None, tail_ok=False):
     """Целые строки + сумма длительностей. Некратный хвост (краш при записи)
     отбрасывается с предупреждением — в единый файл идут только целые строки.
 
@@ -129,7 +131,7 @@ def payload_rows_durs(payload, stride, name, hdr=None):
     """
     n_rows = len(payload) // stride
     rem = len(payload) % stride
-    if rem:
+    if rem and not tail_ok:   # v6: хвост разобран как трейлер в _v6_prepare
         print(f"  ⚠ {name}: некратный хвост {rem} B отброшен (недописанная строка)")
     # v3: duration offset из row_fields; v1/v2: stride-2 (последние 2 байта строки)
     dur_off = stride - 2
@@ -201,6 +203,7 @@ class Stitcher:
 
     def _undo_append(self, pre_size, snapshot):
         self.state = snapshot
+        self._truncate_jsonl(getattr(self, "_jsonl_before", None))
         self.dirty = True      # пока откат не удался, дописывать в файл нельзя
         if pre_size <= 0:
             wf_safe.quarantine(self.path)
@@ -211,10 +214,12 @@ class Stitcher:
 
     def _mark_pending(self, size_before):
         """#WF-ATOM: «приём начат»; упадём до записи расписки — recover откатит файл."""
-        self.state["pending"] = {"size_before": size_before}
+        self._jsonl_before = self._jsonl_size()
+        self.state["pending"] = {"size_before": size_before, "jsonl_before": self._jsonl_before}
         self._save_state()
 
     def _load_state(self):
+        self._recover_jsonl()   # до recover: он снимает pending
         wf_safe.recover(self.path, self.state_path)
         path = self.path
         file_ok = os.path.exists(path) and os.path.getsize(path) >= 8
@@ -371,7 +376,8 @@ class Stitcher:
         hdr, prefix, payload = parse_aswf(blob, name)
         ch = hdr["channels"]
         stride = hdr.get("row_stride", ch * 2)
-        whole, n_rows, dur = payload_rows_durs(payload, stride, name, hdr)
+        v6 = self._v6_prepare(name, blob, hdr, stride)   # None для v5
+        whole, n_rows, dur = payload_rows_durs(payload, stride, name, hdr, tail_ok=v6 is not None)
 
         crc_bad, crc_checked, sum_bins = verify_rows(whole, stride, n_rows, hdr, name)
 
@@ -384,6 +390,8 @@ class Stitcher:
             last_seq = anchor.get("last_seg_seq")
             if last_seq is not None:
                 seq_gap = seq - last_seq - 1   # 0 = непрерывно, >0 = пропуск, <0 = дубль/реордер
+        if v6 is not None:   # v6: по prev_seg_seq и Clear (п. 10)
+            seq_gap = self._v6_seq_gap(v6, anchor.get("last_seg_seq"), seq_gap)
 
         # #DATA-1c: reconciliation ПРЕДЫДУЩЕГО сегмента. Прибор-дельта событий =
         # total_at_open текущего − total_at_open предыдущего; сверяем с Σ bins пред.
@@ -428,6 +436,8 @@ class Stitcher:
             # прошлый откат не удался: довести его по pending на диске, иначе строки задвоятся
             self._load_state()
             self.dirty = False
+        if v6 is not None:   # дубли по (rec_session, row_seq) и содержимому не пишутся повторно
+            whole, n_rows, dur = self._v6_plan(v6, whole, stride)
         snapshot = copy.deepcopy(self.state)   # #WF-DURABLE: откат, если расписка не запишется
         pre_size = 0
         if not os.path.exists(self.path):
@@ -435,7 +445,7 @@ class Stitcher:
             self._mark_pending(0)
             try:
                 with open(self.path, "wb") as f:
-                    f.write(prefix)
+                    f.write(v6["prefix"] if v6 is not None else prefix)
                     f.write(whole)
                     f.flush()
                     os.fsync(f.fileno())
@@ -477,6 +487,11 @@ class Stitcher:
                     tf.truncate(pre_size)
                 raise
 
+        try:
+            v6sum = self._v6_commit(v6, name, blob, n_rows) if v6 is not None else None
+        except OSError:
+            self._undo_append(pre_size, snapshot)
+            raise
         self.state.pop("pending", None)   # #WF-ATOM: данные и расписка пишутся одним save
         # #WF-CHAIN: порядковый номер приёма по всей цепочке — по нему ищется свежий файл
         self.state["chain_n"] = int(anchor.get("chain_n") or 0) + 1
@@ -510,8 +525,178 @@ class Stitcher:
             self._undo_append(pre_size, snapshot)
             raise
         return n_rows, gap, {"crc_bad": crc_bad, "crc_checked": crc_checked,
-                             "seq_gap": seq_gap, "recon": recon}
+                             "seq_gap": seq_gap, "recon": recon, "v6": v6sum}
 
+    def _jsonl_path(self, path=None):
+        """Путь к .segments.jsonl рядом с файлом .aswf."""
+        return os.path.splitext(path or self.path)[0] + ".segments.jsonl"
+
+    def _jsonl_size(self):
+        """Размер jsonl-файла в байтах, 0 если файла нет."""
+        p = self._jsonl_path()
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+
+    def _truncate_jsonl(self, size):
+        """Обрезать jsonl до size байт, если файл длиннее."""
+        if not isinstance(size, int):
+            return
+        p = self._jsonl_path()
+        try:
+            cur = os.path.getsize(p)
+        except OSError:
+            return
+        if cur > size:
+            with open(p, "r+b") as f:
+                f.truncate(size)
+                f.flush()
+                os.fsync(f.fileno())
+
+    def _recover_jsonl(self):
+        """Откатить jsonl до точки до фиксации (вызывается до загрузки state)."""
+        sp = self.path + ".state.json"
+        try:
+            with open(sp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        pend = data.get("pending")
+        if not isinstance(pend, dict):
+            return
+        jb = pend.get("jsonl_before")
+        if isinstance(jb, int):
+            self._truncate_jsonl(jb)
+
+    def _v6_prepare(self, name, blob, hdr, stride):
+        """Спринт-валидация V6-сегмента: CRC шапки, baseline, трейлер; возвращает ctx."""
+        if not wf_v6.is_v6(hdr):
+            return None
+        info = wf_v6.parse_header(blob, name)
+        for w in info["warnings"]:
+            print(f"  ⚠ {w}")
+        hc = wf_v6.hdr_crc_check(blob, info["hlen"], info["hdr"])
+        if hc is False:
+            raise ValueError(f"{name}: hdr_crc32 шапки не сходится — шапка повреждена, сегмент оставлен на плате")
+        bc = wf_v6.baseline_crc_check(blob, info["hdr"], info["hlen"], info["P"])
+        if bc is False:
+            raise ValueError(f"{name}: baseline_crc32 не сходится — baseline повреждён, сегмент оставлен на плате")
+        tinfo = wf_v6.parse_trailer(blob, info["P"], stride)
+        offs = wf_v6.field_offsets(hdr)
+        R = tinfo["R"]
+        last_seq = None
+        if R > 0 and "row_seq" in offs:
+            last_seq = struct.unpack_from("<I", blob, info["P"] + (R - 1) * stride + offs["row_seq"])[0]
+        confirmed = wf_v6.trailer_valid(tinfo, info["hdr"], last_seq)
+        if tinfo["rem"] and not confirmed:
+            print(f"  ⚠ {name}: хвост {tinfo['rem']} B не является верным трейлером ASWT — сегмент неподтверждён, хвост отброшен, строки проверяются по CRC")
+        if not confirmed and tinfo["rem"] == 0 and hdr.get("kind") == "segment":
+            print(f"  ⚠ {name}: трейлера нет — сегмент не финализирован (неподтверждён), строки проверяются по CRC")
+        prefix = wf_v6.stitched_header_bytes(blob) if hdr.get("kind") == "segment" else blob[:info["P"]]
+        return {"info": info, "tinfo": tinfo, "offs": offs, "confirmed": confirmed, "prefix": prefix, "hdr": hdr, "stride": stride}
+
+    def _read_stored_row(self, file_name, idx, stride):
+        """Прочитать строку idx из ранее зашитого файла (None при ошибке)."""
+        try:
+            fp = os.path.join(os.path.dirname(self.path), file_name)
+            with open(fp, "rb") as f:
+                head8 = f.read(8)
+                if len(head8) < 8:
+                    return None
+                hlen = struct.unpack_from("<I", head8, 4)[0]
+                header = json.loads(f.read(hlen).decode("utf-8"))
+                B = 0
+                if "baseline" in header and isinstance(header["baseline"], dict):
+                    bl = header["baseline"]
+                    if "channels" in bl:
+                        B = bl["channels"] * 4
+                    elif "count" in bl:
+                        B = bl["count"] * 4
+                if header.get("row_stride") != stride:
+                    return None
+                f.seek(8 + hlen + B + idx * stride)
+                row = f.read(stride)
+                return row if len(row) == stride else None
+        except (OSError, ValueError, KeyError, struct.error):
+            return None
+
+    def _v6_plan(self, ctx, whole, stride):
+        """Реестр: отобрать строки к записи (keep), посчитать длительность."""
+        n = len(whole) // stride
+        rows = [whole[i * stride:(i + 1) * stride] for i in range(n)]
+        offs = ctx["offs"]
+        metas = [wf_v6.row_meta(r, offs) for r in rows]
+        crc = [wf_v6.row_crc_ok(r, ctx["hdr"]) for r in rows]
+        src = wf_chain.latest_with_key(self.state, self.path, "v6")
+        led = wf_ledger.normalize(src.get("v6"))
+        try:
+            file_rows_now = max(0, (os.path.getsize(self.path) - self._prefix_len()) // stride)
+        except OSError:
+            file_rows_now = 0
+        new_led, rep = wf_ledger.plan_rows(
+            led, metas, crc, rows,
+            lambda b: wf_v6.row_content(b, offs),
+            os.path.basename(self.path),
+            file_rows_now,
+            lambda fn, i: self._read_stored_row(fn, i, stride),
+            ctx["hdr"].get("rows_lost_before"),
+        )
+        for w in rep["warnings"]:
+            print(f"  ⚠ {w}")
+        if rep["dups"]:
+            print(f"  дубли строк: {rep['dups']} (тот же ключ и содержимое) — не записаны повторно")
+        keep = rep["keep"]
+        new_whole = b"".join(rows[i] for i in keep)
+        dur = sum(metas[i]["duration"] or 0 for i in keep)
+        ctx["led"] = new_led
+        ctx["rep"] = rep
+        ctx["file_rows_now"] = file_rows_now
+        ctx["metas"] = metas
+        ctx["keep"] = keep
+        return new_whole, len(keep), dur
+
+    def _v6_seq_gap(self, ctx, last_seg_seq, old_gap):
+        """Проверка непрерывности seq между сегментами (chain_check)."""
+        cc = wf_ledger.chain_check(ctx["hdr"], last_seg_seq)
+        for w in cc["warnings"]:
+            print(f"  ⚠ {w}")
+        ctx["chain"] = cc
+        return cc["seq_gap"] if cc["seq_gap"] is not None else old_gap
+
+    def _v6_commit(self, ctx, name, blob, rows_written):
+        """Финализация: запись receipt в jsonl + обновление state (вызывается после fsync)."""
+        sessions = list(self.state.get("bl_sessions") or [])
+        rs = ctx["hdr"].get("rec_session")
+        b64 = None
+        if ctx["hdr"].get("kind") == "segment" and rs is not None and rs not in sessions:
+            b64 = wf_v6.baseline_b64(blob, ctx["info"])
+            sessions.append(rs)
+        rec = wf_v6.jsonl_record(name, blob, ctx["info"], ctx["tinfo"], ctx["confirmed"], ctx["file_rows_now"], rows_written, b64)
+        line = json.dumps(rec, ensure_ascii=False) + "\n"
+        jp = self._jsonl_path()
+        with open(jp, "a", encoding="utf-8", newline="\n") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        self.state["bl_sessions"] = sessions[-256:]
+        self.state["v6"] = ctx["led"]
+        rep = ctx["rep"]
+        for key, val in (("rows_missing_total", rep["missing"]), ("rows_board_lost_total", rep["board_lost"]),
+                         ("row_dups_total", rep["dups"]), ("row_conflicts_total", rep["conflicts"]),
+                         ("row_reorders_total", rep["reorders"])):
+            self.state[key] = int(self.state.get(key, 0)) + val
+        cc = ctx.get("chain") or {}
+        if cc.get("unconfirmed_prev"):
+            self.state["unconfirmed_total"] = int(self.state.get("unconfirmed_total", 0)) + 1
+        if isinstance(cc.get("prev_session_rows_lost"), int) and cc["prev_session_rows_lost"] > 0:
+            self.state["rows_board_lost_total"] = int(self.state.get("rows_board_lost_total", 0)) + cc["prev_session_rows_lost"]
+        if not ctx["confirmed"] and ctx["hdr"].get("kind") == "segment":
+            self.state["unconfirmed_total"] = int(self.state.get("unconfirmed_total", 0)) + 1
+        return {"confirmed": ctx["confirmed"], "missing": rep["missing"], "board_lost": rep["board_lost"],
+                "dups": rep["dups"], "conflicts": rep["conflicts"], "reorders": rep["reorders"]}
     def _truncate_orphan_tail(self, stride, name):
         """#DATA-8 (находка Codeaudit P2, 2026-08-17): срезать неполную строку в
         хвосте файла шва ДО дозаписи. Откат по OSError покрывает только сбои,

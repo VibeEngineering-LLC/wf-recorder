@@ -113,9 +113,23 @@ def chain_anchor(current_state, path):
     return best
 
 
+def latest_with_key(current_state, path, key):
+    """#V6: state самого свежего файла цепочки, где есть key (в т.ч. пустой текущий)."""
+    def _cn(st):
+        cn = st.get("chain_n")
+        return 0 if isinstance(cn, bool) or not isinstance(cn, (int, float)) else cn
+    best = current_state if key in current_state else None
+    for _sf, st in _siblings(path):
+        if key in st and (best is None or _cn(st) > _cn(best)):
+            best = st
+    return best if best is not None else current_state
+
+
 def integrity_totals(current_state, path):
     """Сумма CRC/gaps/seq-наказаний по цепочке."""
-    keys = ("crc_checked_total", "crc_bad_total", "seg_gaps_total", "seq_back_total")
+    keys = ("crc_checked_total", "crc_bad_total", "seg_gaps_total", "seq_back_total",
+            "rows_missing_total", "rows_board_lost_total", "row_dups_total",
+            "row_conflicts_total", "row_reorders_total", "unconfirmed_total")
     totals = {k: 0 for k in keys}
 
     def _add(st):
