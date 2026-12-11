@@ -313,7 +313,8 @@ def test_v5_kak_ranshe(tmp_path):
 
 
 def test_nastoyashchie_v5_s_platy(tmp_path):
-    D = r"<local-dir>"
+    # каталог настоящих сегментов v5 с платы (#SA-3a); вне репозитория, задаётся окружением
+    D = os.environ.get("WF_V5_SEGMENTS_DIR", "")
     names = ["seg_00058.aswf", "seg_00060.aswf", "seg_00062.aswf", "seg_00063.aswf"]
     paths = [os.path.join(D, n) for n in names]
     if not all(os.path.exists(pth) for pth in paths):
