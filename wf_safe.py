@@ -41,8 +41,10 @@ def recover(path, state_path):
                 quarantine(path)
             return
 
-    if os.path.exists(path) and os.path.getsize(path) < 8:
+    if os.path.exists(path) and not _header_ok(path):
         quarantine(path)
+        if os.path.exists(state_path):
+            quarantine(state_path)
         return
 
     pending = state.get("pending")
@@ -54,6 +56,14 @@ def recover(path, state_path):
         if size_before <= 0:
             quarantine(path)
         elif os.path.getsize(path) > size_before:
+            # отрезаемое не уничтожается, а откладывается рядом
+            with open(path, "rb") as src:
+                src.seek(size_before)
+                tail = src.read()
+            with open(f"{path}.cut-{time.strftime('%Y%m%d-%H%M%S')}", "ab") as dst:
+                dst.write(tail)
+                dst.flush()
+                os.fsync(dst.fileno())
             with open(path, "r+b") as f:
                 f.truncate(size_before)
                 f.flush()
@@ -68,6 +78,22 @@ def recover(path, state_path):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, state_path)
+
+
+def _header_ok(path):
+    """Файл начинается с читаемой шапки: 4 байта магии, uint32 длина, JSON-объект."""
+    if os.path.getsize(path) < 8:
+        return False
+    with open(path, "rb") as f:
+        head = f.read(8)
+        hlen = int.from_bytes(head[4:8], "little")
+        if not 2 <= hlen <= 1 << 20:
+            return False
+        raw = f.read(hlen)
+    try:
+        return isinstance(json.loads(raw.decode("utf-8").rstrip("\x00 \r\n")), dict)
+    except ValueError:
+        return False
 
 
 class FileLock:
@@ -115,9 +141,14 @@ class OrderGate:
 
     def stop_here(self, name, status):
         """True — остановиться на сегменте; False — пропустить и идти дальше."""
-        if status.startswith("error:get:"):
+        http_error = status.startswith("error:get:") and "HTTP Error" in status \
+            and "HTTP Error 503" not in status
+        # нет связи, плата занята, не пишется диск — ждать, сколько потребуется
+        if status.startswith("error:get:") and not http_error:
             return True
-        if status == "sizemismatch" or status.startswith("error:stitch:"):
+        if status.startswith("error:stitch:["):
+            return True
+        if http_error or status == "sizemismatch" or status.startswith("error:stitch:"):
             self.fails[name] = self.fails.get(name, 0) + 1
             if self.fails[name] < self.limit:
                 return True

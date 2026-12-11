@@ -58,6 +58,7 @@ import urllib.error
 import zlib
 from array import array
 
+import copy
 import wf_safe
 
 _cli_gate = wf_safe.OrderGate()   # #WF-ORDER для консольного режима
@@ -197,6 +198,14 @@ class Stitcher:
         self.state_path = path + ".state.json"
         self.temps_path = path + ".temps.csv"
 
+    def _undo_append(self, pre_size, snapshot):
+        self.state = snapshot
+        if pre_size <= 0:
+            wf_safe.quarantine(self.path)
+        else:
+            with open(self.path, "r+b") as f:
+                f.truncate(pre_size)
+
     def _mark_pending(self, size_before):
         """#WF-ATOM: «приём начат»; упадём до записи расписки — recover откатит файл."""
         self.state["pending"] = {"size_before": size_before}
@@ -275,9 +284,21 @@ class Stitcher:
         .temps.csv остаются на диске нетронутыми -- решение об удалении
         сегмента на плате не должно зависеть от того, что успело поменяться
         в шапке прошивки."""
-        old_path = self.path
-        self._set_paths(self._rotated_path(new_stride, new_cal if cal_changed else None))
-        self._load_state()
+        old_path, old_state = self.path, self.state
+        target = self._rotated_path(new_stride, new_cal if cal_changed else None)
+        try:
+            self._set_paths(target)
+            if os.path.exists(target):
+                thdr, tstride, tch = self._file_header()
+                if thdr.get("calibration") != new_cal:
+                    # файл этого формата уже есть, но с другой калибровкой
+                    self._set_paths(self._rotated_path(new_stride, new_cal))
+            self._load_state()
+        except Exception:
+            # state продолжения занят и т.п.: остаться целиком на прежнем файле
+            self._set_paths(old_path)
+            self.state = old_state
+            raise
         parts = []
         if old_stride != new_stride or old_ch != new_ch:
             ch_note = "" if old_ch == new_ch else f", ch {old_ch}→{new_ch}"
@@ -396,6 +417,8 @@ class Stitcher:
                     return 0, None, None
 
         gap = None
+        snapshot = copy.deepcopy(self.state)   # #WF-DURABLE: откат, если расписка не запишется
+        pre_size = 0
         if not os.path.exists(self.path):
             # первый сегмент задаёт шапку файла (saved_rows=0 -> derive-from-size)
             self._mark_pending(0)
@@ -465,7 +488,13 @@ class Stitcher:
             self.state["seg_gaps_total"] = self.state.get("seg_gaps_total", 0) + seq_gap
         elif seq_gap is not None and seq_gap < 0:
             self.state["seq_back_total"] = self.state.get("seq_back_total", 0) + 1
-        self._save_state()
+        try:
+            self._save_state()
+        except OSError:
+            # #WF-DURABLE: расписки на диске нет — значит и сегмент не принят: иначе
+            # следующий проход стёр бы его на плате по расписке из памяти
+            self._undo_append(pre_size, snapshot)
+            raise
         return n_rows, gap, {"crc_bad": crc_bad, "crc_checked": crc_checked,
                              "seq_gap": seq_gap, "recon": recon}
 

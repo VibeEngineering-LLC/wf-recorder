@@ -36,6 +36,7 @@ if sys.stderr is not None:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glob  # noqa: E402
+import re  # noqa: E402
 import wf_safe  # noqa: E402
 import wf_extras as wfx  # noqa: E402
 import wf_pull_client as wpc  # noqa: E402  (Stitcher, get_csrf, list_segments, ...)
@@ -81,6 +82,7 @@ class RecorderCore:
         st = self.stitcher.state
         self.crc_checked = st.get("crc_checked_total", 0)
         self.crc_bad = st.get("crc_bad_total", 0)
+        self.crc_checked = max(self.crc_checked, self.crc_bad)   # state от версий до 0.5
         self.seg_gaps = st.get("seg_gaps_total", 0)
         self.seq_back = st.get("seq_back_total", 0)
         self.integrity_ok = not (self.crc_bad or self.seg_gaps or self.seq_back)
@@ -303,12 +305,23 @@ class RecorderUI:
                 pass
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(300, self.tick)
+        self.autostart_pending = bool(args.autostart)
         if args.autostart:
             self.toggle()
         if args.exit_after:
             self.root.after(args.exit_after * 1000, self.root.destroy)
 
     # -------------------------------------------------------------- действия
+    def _start_failed(self, msg):
+        self._log_ui(msg)
+        if self.autostart_pending:
+            self._log_ui("автозапуск: повторю через минуту")
+            self.root.after(60000, self._retry_autostart)
+
+    def _retry_autostart(self):
+        if self.autostart_pending and not (self.core and self.core.running):
+            self.toggle()
+
     def on_close(self):
         if self.core and self.core.running:
             if not messagebox.askyesno("Выход", "Идёт запись. Остановить и закрыть программу?"):
@@ -404,17 +417,23 @@ class RecorderUI:
         except ValueError:
             interval = DEF_INTERVAL
         path = os.path.abspath(self.file_var.get())
-        os.makedirs(os.path.dirname(path), exist_ok=True)
         lock = wf_safe.FileLock(path)
-        if not lock.acquire():
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            got = lock.acquire()
+        except OSError as e:
+            self._start_failed(f"⚠ файл записи недоступен: {e}")
+            return
+        if not got:
             self._log_ui("⚠ этот файл уже пишет другая копия программы — Старт отменён")
             return
         try:
             self.core = RecorderCore(self.host_var.get(), path, interval)
         except Exception as e:
             lock.release()
-            self._log_ui(f"⚠ не удалось открыть файл записи: {e}")
+            self._start_failed(f"⚠ не удалось открыть файл записи: {e}")
             return
+        self.autostart_pending = False
         self.core.lock = lock
         wfx.save_settings(self.host_var.get(), path, interval)
         self.core.start()
@@ -477,7 +496,10 @@ def set_aside_recording(path):
     """Переименовать прежнюю запись под этим именем: файл, state, temps и файлы-продолжения
     (<имя>__*.aswf). Ничего не удаляет. Возвращает список новых имён."""
     root, ext = os.path.splitext(path)
-    mains = [path] + sorted(glob.glob(glob.escape(root) + "__*" + glob.escape(ext)))
+    continuations = glob.glob(glob.escape(root) + "__s*" + glob.escape(ext))
+    mains = [path] + sorted(
+        c for c in continuations
+        if re.fullmatch(r"__s\d+(__c\w{8})?", c[len(root):len(c) - len(ext)]))
     moved = []
     for main_file in mains:
         for suffix in ("", ".state.json", ".temps.csv"):
