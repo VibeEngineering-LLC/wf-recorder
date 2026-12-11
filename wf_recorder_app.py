@@ -111,6 +111,7 @@ class RecorderCore:
             self.events.put(("status", None))
         except Exception:
             pass
+        wpc.ack_wait = self._stop.wait   # #WF-503: «Стоп» прерывает паузу перед повтором
         while not self._stop.is_set():
             try:
                 self._one_pass()

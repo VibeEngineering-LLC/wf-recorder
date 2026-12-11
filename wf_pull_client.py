@@ -539,10 +539,27 @@ def _spare_collision(dst, blob, name):
     return dst
 
 
+ACK_BUSY_TRIES = 6       # #WF-503: всего попыток удаления, пока плата занята
+ACK_BUSY_WAIT_MAX = 30   # потолок паузы из Retry-After, с
+ack_wait = time.sleep    # приложение подменяет на stop.wait: «Стоп» не ждёт паузу
+
+
 def ack_delete(host, name, token):
-    st, _ = http_post(host + "/api/waterfall/segment/delete?name=" + name,
-                      headers={"X-CSRF-Token": token})
-    return st == 200
+    """503 = очередь удалений платы (8 мест) полна: ждём Retry-After и повторяем."""
+    url = host + "/api/waterfall/segment/delete?name=" + name
+    for attempt in range(1, ACK_BUSY_TRIES + 1):
+        try:
+            st, body = http_post(url, headers={"X-CSRF-Token": token})
+            return st == 200 and '"ok":false' not in body
+        except urllib.error.HTTPError as e:
+            if e.code != 503 or attempt == ACK_BUSY_TRIES:
+                raise
+            try:
+                delay = int(e.headers.get("Retry-After", 5))
+            except (AttributeError, TypeError, ValueError):
+                delay = 5
+            if ack_wait(min(max(delay, 1), ACK_BUSY_WAIT_MAX)):   # True = нажат «Стоп»
+                raise
 
 
 def fetch_one_filemode(host, out_dir, seg, token):
