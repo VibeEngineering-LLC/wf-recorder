@@ -409,3 +409,25 @@ def test_kill_mezhdu_jsonl_i_raspiskoi(tmp_path):
         jl_lines = [l for l in f if l.strip()]
     assert len(jl_lines) == 1, "jsonl восстановлен до 1 строки"
     assert file_rows(p) == 2, "Файл восстановлен до 2 строк"
+
+
+def test_n1_ne_oserror_ne_ostavlyaet_raspisku_v_pamyati(tmp_path, monkeypatch):
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    st.append_segment("A", wf_v6.build_segment(rows_n(3), seg_seq=1))
+    orig_save = wpc.Stitcher._save_state
+    calls = [0]
+
+    def flaky(self):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise TypeError("bad state (test)")
+        return orig_save(self)
+
+    monkeypatch.setattr(wpc.Stitcher, "_save_state", flaky)
+    blob_b = wf_v6.build_segment(rows_n(3, base=10), seg_seq=2, row_seq_first=3)
+    with pytest.raises(TypeError):
+        st.append_segment("B", blob_b)
+    assert file_rows(p) == 3, "файл откатился"
+    assert "B" not in st.state["ingested"], "расписки B нет в памяти"
+    assert not st.ingest_confirmed("B", wpc.seg_digest(blob_b))

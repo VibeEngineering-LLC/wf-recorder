@@ -489,7 +489,7 @@ class Stitcher:
 
         try:
             v6sum = self._v6_commit(v6, name, blob, n_rows) if v6 is not None else None
-        except OSError:
+        except Exception:
             self._undo_append(pre_size, snapshot)
             raise
         self.state.pop("pending", None)   # #WF-ATOM: данные и расписка пишутся одним save
@@ -519,7 +519,7 @@ class Stitcher:
             self.state["seq_back_total"] = self.state.get("seq_back_total", 0) + 1
         try:
             self._save_state()
-        except OSError:
+        except Exception:   # #V6-N1: не только OSError — иначе расписка остаётся в памяти
             # #WF-DURABLE: расписки на диске нет — значит и сегмент не принят: иначе
             # следующий проход стёр бы его на плате по расписке из памяти
             self._undo_append(pre_size, snapshot)
