@@ -113,7 +113,8 @@ def parse_aswf(blob, name):
     if blob[:4] != b"ASWF":
         raise ValueError(f"{name}: bad magic {blob[:4]!r}")
     hlen = struct.unpack_from("<I", blob, 4)[0]
-    hdr = json.loads(blob[8:8 + hlen].decode("utf-8"))
+    htext = blob[8:8 + hlen].decode("utf-8")   # #V6-D2: за объектом JSON — резерв, не парсим его
+    hdr, _ = json.JSONDecoder().raw_decode(htext, len(htext) - len(htext.lstrip()))
     baseline_bytes = 0
     if "baseline" in hdr:
         b = hdr["baseline"]

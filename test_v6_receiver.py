@@ -7,6 +7,7 @@ import zlib
 import pytest
 
 import wf_v6
+import wf_ledger
 import wf_pull_client as wpc
 import wf_chain
 
@@ -553,3 +554,36 @@ def test_n4a_povtor_bez_ack_cheres_raspisku_proveryaet_disk(tmp_path, monkeypatc
     assert r3[0] == "ok"
     assert r4[0] == "ok"
     assert file_rows(p2) == 3
+
+
+@pytest.mark.parametrize("bit", [0, 1, 2, 3])
+def test_d1_prev_fin_err_bit2_ne_podtverzhdaet(bit):
+    blob = wf_v6.build_segment(rows_n(1), seg_seq=2, extra_hdr={"prev_seg_seq": 1, "prev_fin_err": 1 << bit})
+    hdr = wf_v6.parse_header(blob)["hdr"]
+    r = wf_ledger.chain_check(hdr, 1)
+    assert r["unconfirmed_prev"] is True
+
+
+def test_d1_prev_fin_err_nol_podtverzhdaet():
+    blob = wf_v6.build_segment(rows_n(1), seg_seq=2, extra_hdr={"prev_seg_seq": 1, "prev_fin_err": 0})
+    hdr = wf_v6.parse_header(blob)["hdr"]
+    r = wf_ledger.chain_check(hdr, 1)
+    assert r["unconfirmed_prev"] is False
+
+
+def test_d2_nepustoi_ostatok_rezerva_shapki():
+    blob = bytearray(wf_v6.build_segment(rows_n(2), seg_seq=1))
+    hlen = struct.unpack_from("<I", blob, 4)[0]
+    blob[8 + hlen - 4: 8 + hlen] = b"zzzz"
+    hdr, prefix, payload = wpc.parse_aswf(bytes(blob), "t")
+    assert hdr["kind"] == "segment"
+
+
+def test_d3_hdr_crc_ishetsya_vnutri_obekta():
+    blob = bytearray(wf_v6.build_segment(rows_n(2), seg_seq=1))
+    info = wf_v6.parse_header(bytes(blob))
+    hlen = info["hlen"]
+    ok0 = wf_v6.hdr_crc_check(bytes(blob), hlen, info["hdr"])
+    assert ok0 is True
+    blob[8 + hlen - 40: 8 + hlen] = b',"hdr_crc32":0'.ljust(40)
+    assert wf_v6.hdr_crc_check(bytes(blob), hlen, info["hdr"]) is True

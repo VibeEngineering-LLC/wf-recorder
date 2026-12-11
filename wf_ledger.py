@@ -5,7 +5,7 @@ import copy
 BIT_GAP_BEFORE = 4
 BIT_SESSION_FIRST = 5
 GAP_CAUSES_CLEARED = 1 << 14
-FIN_ERR_UNCONFIRMED = (1 << 0) | (1 << 1) | (1 << 3)
+FIN_ERR_UNCONFIRMED = 0x0F   # #V6-D1: биты 0-3 (по SPEC), не 0,1,3
 MAX_SESSIONS = 64
 
 

@@ -13,7 +13,7 @@ BIT_REBOOT_BEFORE = 7
 BIT_DEVICE_RESET = 15
 GAP_CAUSE_MASK = 0x3F00
 GAP_CAUSES_CLEARED = 1 << 14
-FIN_ERR_UNCONFIRMED = (1 << 0) | (1 << 1) | (1 << 3)
+FIN_ERR_UNCONFIRMED = 0x0F   # #V6-D1: биты 0-3 (по SPEC), не 0,1,3
 
 _TRAILER_FMT = "<4sHHIIIIII4sIIIII4sI"
 assert struct.calcsize(_TRAILER_FMT) == 64
@@ -53,7 +53,14 @@ def parse_header(blob, name=""):
 
 def hdr_crc_check(blob, hlen, hdr):
     """Проверить CRC32 шапки; вернуть True/False/None."""
-    pos = blob[8:8 + hlen].rfind(b',"hdr_crc32":')
+    raw = blob[8:8 + hlen]
+    try:   # #V6-D3: ищем внутри самого JSON-объекта, не во всём резерве шапки
+        text = raw.decode("utf-8")
+        _, end = json.JSONDecoder().raw_decode(text, len(text) - len(text.lstrip()))
+        raw = raw[:len(text[:end].encode("utf-8"))]
+    except (ValueError, UnicodeDecodeError):
+        pass
+    pos = raw.rfind(b',"hdr_crc32":')
     if "hdr_crc32" not in hdr:
         if has_field(hdr, "row_seq"):
             return False
