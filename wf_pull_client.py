@@ -62,6 +62,9 @@ import wf_safe
 
 _cli_gate = wf_safe.OrderGate()   # #WF-ORDER для консольного режима
 
+# #WF-PROXY: плата в локальной сети — системный прокси для неё не используется
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+
 if sys.stdout is not None:
     sys.stdout.reconfigure(encoding="utf-8")
 if sys.stderr is not None:
@@ -456,6 +459,12 @@ class Stitcher:
             self.state["last_total_at_open"] = tao
         self.state["last_sum_bins"] = sum_bins
         self.state["crc_bad_total"] = self.state.get("crc_bad_total", 0) + crc_bad
+        # #WF-STICKY: итоги целостности живут вместе с файлом, а не с запуском программы
+        self.state["crc_checked_total"] = self.state.get("crc_checked_total", 0) + crc_checked
+        if seq_gap is not None and seq_gap > 0:
+            self.state["seg_gaps_total"] = self.state.get("seg_gaps_total", 0) + seq_gap
+        elif seq_gap is not None and seq_gap < 0:
+            self.state["seq_back_total"] = self.state.get("seq_back_total", 0) + 1
         self._save_state()
         return n_rows, gap, {"crc_bad": crc_bad, "crc_checked": crc_checked,
                              "seq_gap": seq_gap, "recon": recon}
@@ -515,10 +524,14 @@ class Stitcher:
         now = time.time()
         iso = datetime.datetime.fromtimestamp(now).isoformat(timespec="seconds")
         new = not os.path.exists(self.temps_path)
-        with open(self.temps_path, "a", encoding="utf-8") as f:
-            if new:
-                f.write("unix_ts;iso;t1;t2;t3\n")
-            f.write(f"{now:.0f};{iso};{t1};{t2};{t3}\n")
+        try:
+            with open(self.temps_path, "a", encoding="utf-8") as f:
+                if new:
+                    f.write("unix_ts;iso;t1;t2;t3\n")
+                f.write(f"{now:.0f};{iso};{t1};{t2};{t3}\n")
+        except OSError as e:
+            # файл открыт в Excel и т.п. — температура не повод останавливать забор спектра
+            print(f"  ⚠ температура не записана: {e}")
         return t1, t2, t3
 
 
@@ -714,7 +727,7 @@ def one_pass(host, out_dir, stitcher):
                         print(f"      сегмента на плате нет. Причины: вытеснен кольцом "
                               f"(забор реже, чем плата пишет) либо оборван перезагрузкой "
                               f"(незавершённый сегмент не переживает ребут — так устроена "
-                              f"запись). Сверьте seg_dropped в /api/waterfall/status")
+                              f"запись). Сверьте seg_evicted и seg_lost в /api/waterfall/status")
                 elif sg is not None and sg < 0:
                     print(f"    ⚠ #DATA-1b seg_seq откат {sg} (дубль/реордер)")
                 rc = diag["recon"]

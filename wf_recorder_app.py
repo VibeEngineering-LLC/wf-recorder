@@ -70,6 +70,18 @@ class RecorderCore:
         self.seg_gaps = 0        # пропущено сегментов по разрыву seg_seq (#DATA-1b)
         # #DATA-2: recon (#DATA-1c) — справочная метрика, в вердикт целостности не входит
         self.integrity_ok = True    # False при порче CRC32 или разрыве seq
+        self.seq_back = 0
+        self.link_error = False     # последний проход не дошёл до платы
+        self._load_integrity()
+
+    def _load_integrity(self):
+        """#WF-STICKY: тревога по этому файлу переживает перезапуск программы."""
+        st = self.stitcher.state
+        self.crc_checked = st.get("crc_checked_total", 0)
+        self.crc_bad = st.get("crc_bad_total", 0)
+        self.seg_gaps = st.get("seg_gaps_total", 0)
+        self.seq_back = st.get("seq_back_total", 0)
+        self.integrity_ok = not (self.crc_bad or self.seg_gaps or self.seq_back)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -118,9 +130,11 @@ class RecorderCore:
         while not self._stop.is_set():
             try:
                 self._one_pass()
+                self.link_error = False
             except Exception as e:  # сеть/плата недоступны — ждём следующий проход
                 self._log(f"проход не удался: {e}")
                 self.board = {}   # сбросить устаревший статус платы → UI покажет «нет связи»
+                self.link_error = True
             self.events.put(("status", None))
             self._stop.wait(self.interval)
         if self.lock:
@@ -196,10 +210,12 @@ class RecorderCore:
         if sg is not None and sg > 0:
             self.seg_gaps += sg
             self.integrity_ok = False
-            self._log(f"  ✗ #DATA-1b: пропуск {sg} сегм. (кольцо стёрло до pull) — "
-                      f"данные потеряны безвозвратно")
+            self._log(f"  ✗ #DATA-1b: пропуск {sg} сегм. — в файле их нет (плата вытеснила "
+                      f"или не записала)")
         elif sg is not None and sg < 0:
-            self._log(f"  ⚠ #DATA-1b: seg_seq откат {sg} (дубль/реордер)")
+            self.seq_back += 1
+            self.integrity_ok = False
+            self._log(f"  ✗ #DATA-1b: seg_seq откат {sg} (дубль или нарушен порядок)")
 
         rc = diag["recon"]
         if rc is not None:
@@ -396,16 +412,17 @@ class RecorderUI:
         b = c.board
         board_txt = (f"запись {'ВКЛ' if b.get('recording') else 'выкл'}, "
                      f"сегментов {b.get('seg_count', '—')}, "
-                     f"вытеснено {b.get('seg_dropped', '—')}") if b else "нет связи"
+                     f"вытеснено {b.get('seg_evicted', '—')}, "
+                     f"потеряно {b.get('seg_lost', '—')}") if b else "нет связи"
         lp = time.strftime("%H:%M:%S", time.localtime(c.last_pass)) if c.last_pass else "—"
         # --- строка целостности v4 (#REC-13) ---
-        if c.crc_checked or c.seg_gaps:
+        if c.crc_checked or c.seg_gaps or c.seq_back:
             if c.integrity_ok:
                 integ = (f"Целостность: OK  (CRC32 {c.crc_checked}/{c.crc_checked}, "
                          f"пропусков сегм. 0)")
             else:
                 integ = (f"⚠ ЦЕЛОСТНОСТЬ НАРУШЕНА: CRC-порча {c.crc_bad}/{c.crc_checked} строк, "
-                         f"пропущено сегм. {c.seg_gaps}")
+                         f"пропущено сегм. {c.seg_gaps}, нарушений порядка {c.seq_back}")
         else:
             integ = "Целостность: (ещё нет вшитых сегментов)"
         self.stats.config(text=(f"В файле: {rows} строк ({dur_h:.2f} ч)   "
@@ -413,8 +430,10 @@ class RecorderUI:
                                 f"Плата: {board_txt}   Последний проход: {lp}\n"
                                 f"{integ}"))
         # приоритет алярма целостности над состоянием записи
-        if not c.integrity_ok:
-            self.state_lbl.config(text="⚠ ПОРЧА ДАННЫХ", foreground="red")
+        if c.running and c.link_error:
+            self.state_lbl.config(text="⚠ НЕТ СВЯЗИ С ПЛАТОЙ", foreground="red")
+        elif not c.integrity_ok:
+            self.state_lbl.config(text="⚠ НАРУШЕНА ЦЕЛОСТНОСТЬ", foreground="red")
         elif c.running:
             self.state_lbl.config(text="ИДЁТ ЗАПИСЬ", foreground="green")
         else:
