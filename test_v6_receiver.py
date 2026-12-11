@@ -808,7 +808,7 @@ def test_f7_konflikt_povtor_eto_dubl():
     read_row = lambda fn, i: store.get(i)
     led = wf_ledger.empty_ledger()
     led, rep = wf_ledger.plan_rows(
-        led, [_m(7, 0)], [True], [b"A"], lambda b: b, "f", 1, read_row, hdr_session=7,
+        led, [_m(7, 0)], [True], [b"A"], lambda b: b, "f", 0, read_row, hdr_session=7,
     )
     led, rep = wf_ledger.plan_rows(
         led, [_m(7, 0)], [True], [b"B"], lambda b: b, "f", 1, read_row, hdr_session=7,
