@@ -200,11 +200,13 @@ class Stitcher:
 
     def _undo_append(self, pre_size, snapshot):
         self.state = snapshot
+        self.dirty = True      # пока откат не удался, дописывать в файл нельзя
         if pre_size <= 0:
             wf_safe.quarantine(self.path)
         else:
             with open(self.path, "r+b") as f:
                 f.truncate(pre_size)
+        self.dirty = False
 
     def _mark_pending(self, size_before):
         """#WF-ATOM: «приём начат»; упадём до записи расписки — recover откатит файл."""
@@ -288,6 +290,8 @@ class Stitcher:
         target = self._rotated_path(new_stride, new_cal if cal_changed else None)
         try:
             self._set_paths(target)
+            # след аварии (пустой файл, обрывок шапки) убрать ДО чтения шапки
+            wf_safe.recover(self.path, self.state_path)
             if os.path.exists(target):
                 thdr, tstride, tch = self._file_header()
                 if thdr.get("calibration") != new_cal:
@@ -417,6 +421,10 @@ class Stitcher:
                     return 0, None, None
 
         gap = None
+        if getattr(self, "dirty", False):
+            # прошлый откат не удался: довести его по pending на диске, иначе строки задвоятся
+            self._load_state()
+            self.dirty = False
         snapshot = copy.deepcopy(self.state)   # #WF-DURABLE: откат, если расписка не запишется
         pre_size = 0
         if not os.path.exists(self.path):
