@@ -245,6 +245,8 @@ class RecorderCore:
                 self.integrity_ok = False
                 self._log(f"  ✗ v6: не получено строк {v6['missing']}, потеряно платой "
                           f"{v6['board_lost']}, конфликтов {v6['conflicts']}")
+            if v6.get("repairs"):
+                self._log(f"  ✗ v6: копия на диске не проходила CRC у {v6['repairs']} строк — дописаны целые копии")
             if v6["dups"]:
                 self._log(f"  v6: дублей строк {v6['dups']} — не записаны повторно")
             if not v6["confirmed"]:

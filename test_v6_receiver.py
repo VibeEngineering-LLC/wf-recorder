@@ -431,3 +431,125 @@ def test_n1_ne_oserror_ne_ostavlyaet_raspisku_v_pamyati(tmp_path, monkeypatch):
     assert file_rows(p) == 3, "файл откатился"
     assert "B" not in st.state["ingested"], "расписки B нет в памяти"
     assert not st.ingest_confirmed("B", wpc.seg_digest(blob_b))
+
+
+@pytest.mark.parametrize("mode", ["crc_pole", "bait_dannyh"])
+def test_n4_bitaya_kopiya_na_diske_ne_dubl(tmp_path, mode):
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    blob = wf_v6.build_segment(rows_n(3), seg_seq=1)
+    st.append_segment("A", blob)
+
+    with open(p, "rb") as f:
+        data = f.read()
+    info = wf_v6.parse_header(data)
+    S = info["hdr"]["row_stride"]
+    P = info["P"]
+
+    if mode == "crc_pole":
+        off = P + S + wf_v6.field_offsets(info["hdr"])["crc32"]
+        with open(p, "r+b") as f:
+            f.seek(off)
+            f.write(b"\x00" * 4)
+    else:
+        off = P + S + 2
+        with open(p, "r+b") as f:
+            f.seek(off)
+            b = f.read(1)
+            f.seek(off)
+            f.write(bytes([b[0] ^ 0xFF]))
+
+    with open(p, "rb") as f:
+        data2 = f.read()
+    info2 = wf_v6.parse_header(data2)
+    row1 = data2[P + S : P + 2 * S]
+    assert wf_v6.row_crc_ok(row1, info2["hdr"]) is False
+
+    st2 = wpc.Stitcher(p)
+    n, gap, diag = st2.append_segment("A2", blob)
+
+    # порча поля CRC: содержимое совпало, копия битая -> repairs; порча данных: содержимое иное -> conflicts
+    assert diag["v6"]["repairs"] == (1 if mode == "crc_pole" else 0)
+    assert diag["v6"]["conflicts"] == (0 if mode == "crc_pole" else 1)
+    assert diag["v6"]["dups"] == 2
+    assert n == 1
+    assert file_rows(p) == 4
+
+    with open(p, "rb") as f:
+        data3 = f.read()
+    info3 = wf_v6.parse_header(data3)
+    S3 = info3["hdr"]["row_stride"]
+    last_row = data3[-S3:]
+    assert wf_v6.row_crc_ok(last_row, info3["hdr"]) is True
+
+    info_blob = wf_v6.parse_header(blob)
+    Sb = info_blob["hdr"]["row_stride"]
+    Pb = info_blob["P"]
+    intact_row1 = blob[Pb + Sb : Pb + 2 * Sb]
+    assert last_row == intact_row1
+
+
+def test_n4_tseluyu_kopiyu_po_prezhnemu_schitaem_dublem(tmp_path):
+    p = rec(tmp_path)
+    st = wpc.Stitcher(p)
+    blob = wf_v6.build_segment(rows_n(3), seg_seq=1)
+    st.append_segment("A", blob)
+
+    st2 = wpc.Stitcher(p)
+    n, gap, diag = st2.append_segment("A2", blob)
+
+    assert diag["v6"]["repairs"] == 0
+    assert diag["v6"]["dups"] == 3
+    assert n == 0
+    assert file_rows(p) == 3
+
+
+def test_n4a_povtor_bez_ack_cheres_raspisku_proveryaet_disk(tmp_path, monkeypatch):
+    p = rec(tmp_path)
+    blob = wf_v6.build_segment(rows_n(3), seg_seq=1)
+    seg = {"name": "seg_00001", "bytes": len(blob)}
+
+    acks = []
+    ack_ok = [False]
+
+    monkeypatch.setattr(wpc, "http_get", lambda url, *a, **k: blob)
+
+    def _fake_ack_delete(host, name, token):
+        acks.append((host, name, token))
+        return ack_ok[0]
+
+    monkeypatch.setattr(wpc, "ack_delete", _fake_ack_delete)
+
+    r1 = wpc.fetch_one_stitch("http://x", wpc.Stitcher(p), seg, "t")
+    assert r1[0] != "ok"
+    assert len(acks) == 1
+
+    data = open(p, "rb").read()
+    hdr_info = wf_v6.parse_header(data)
+    S = hdr_info["hdr"]["row_stride"]
+    P = hdr_info["P"]
+    off = wf_v6.field_offsets(hdr_info["hdr"])["crc32"]
+    corrupt_at = P + 1 * S + off
+    data = bytearray(data)
+    data[corrupt_at:corrupt_at + 4] = b"\x00\x00\x00\x00"
+    with open(p, "wb") as f:
+        f.write(data)
+
+    row_bytes = open(p, "rb").read()[P + S: P + 2 * S]
+    assert wf_v6.row_crc_ok(row_bytes, hdr_info["hdr"]) is False
+
+    ack_ok[0] = True
+    r2 = wpc.fetch_one_stitch("http://x", wpc.Stitcher(p), seg, "t")
+    assert r2[0] == "held:disk_copy_bad"
+    assert len(acks) == 1
+    assert file_rows(p) == 3
+
+    ok_dir = tmp_path / "ok"
+    ok_dir.mkdir()
+    p2 = str(ok_dir / "запись.aswf")
+    ack_ok[0] = True
+    r3 = wpc.fetch_one_stitch("http://x", wpc.Stitcher(p2), seg, "t")
+    r4 = wpc.fetch_one_stitch("http://x", wpc.Stitcher(p2), seg, "t")
+    assert r3[0] == "ok"
+    assert r4[0] == "ok"
+    assert file_rows(p2) == 3

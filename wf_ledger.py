@@ -25,7 +25,8 @@ def normalize(led):
     return empty_ledger()
 
 
-def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_row, rows_lost_before=None):
+def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_row, rows_lost_before=None,
+              stored_ok=None):
     """Обработка строк: дубли, конфликты, перестановки, разрывы, часы. Возвращает (new_led, report)."""
     new_led = normalize(led)
     keep = []
@@ -33,6 +34,7 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
     warnings = []
     dups = 0
     conflicts = 0
+    repairs = 0
     reorders = 0
     missing_new = 0
     board_lost_new = 0
@@ -113,6 +115,18 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
                 stored = lookup(sess, q)
                 if stored is not None:
                     if content(stored) == content(rows[i]):
+                        if stored_ok is not None and stored_ok(stored) is False:
+                            # #V6-N4: копия на диске не проходит CRC — входная строка не дубль,
+                            # дописываем целую копию и ставим её первой в ведомости
+                            repairs += 1
+                            idx = file_rows_now + len(keep)
+                            keep.append(i)
+                            pending[idx] = rows[i]
+                            sess["ranges"].insert(0, [q, q, idx, file_name])
+                            warnings.append(
+                                f"сессия {key} row_seq {q}: копия на диске не проходит CRC — дописана целая копия"
+                            )
+                            continue
                         dups += 1
                         continue
                     else:
@@ -172,6 +186,7 @@ def plan_rows(led, metas, crc_ok, rows, content, file_name, file_rows_now, read_
         "keep": keep,
         "dups": dups,
         "conflicts": conflicts,
+        "repairs": repairs,
         "reorders": reorders,
         "missing": missing_new,
         "board_lost": board_lost_new,

@@ -429,6 +429,9 @@ class Stitcher:
                 if self.ingest_confirmed(name, seg_digest(blob)):
                     # уже вшит в новый файл (рестарт после ротации, ack платы не
                     # прошёл) — строки не дублируем, снаружи останется только ack
+                    if not self._confirmed_intact(name, blob):   # #V6-N4A: копия на диске битая
+                        return 0, None, {"crc_bad": 0, "crc_checked": 0, "seq_gap": None, "recon": None,
+                                         "v6": None, "disk_bad": True}
                     return 0, None, None
 
         gap = None
@@ -526,6 +529,18 @@ class Stitcher:
             raise
         return n_rows, gap, {"crc_bad": crc_bad, "crc_checked": crc_checked,
                              "seq_gap": seq_gap, "recon": recon, "v6": v6sum}
+
+    def _confirmed_intact(self, name, blob):
+        """#V6-N4A: ack по расписке допустим, только если копии ВСЕХ строк сегмента на диске целы
+        (CRC сохранённой строки, плановая запись пуста). Для v5 -> True."""
+        hdr, _, payload = parse_aswf(blob, name)
+        stride = hdr.get("row_stride", hdr["channels"] * 2)
+        ctx = self._v6_prepare(name, blob, hdr, stride)
+        if ctx is None:
+            return True
+        whole, _, _ = payload_rows_durs(payload, stride, name, hdr, tail_ok=True)
+        _, n, _ = self._v6_plan(ctx, whole, stride)
+        return n == 0
 
     def _jsonl_path(self, path=None):
         """Путь к .segments.jsonl рядом с файлом .aswf."""
@@ -643,7 +658,10 @@ class Stitcher:
             file_rows_now,
             lambda fn, i: self._read_stored_row(fn, i, stride),
             ctx["hdr"].get("rows_lost_before"),
+            stored_ok=lambda r: wf_v6.row_crc_ok(r, ctx["hdr"]),
         )
+        if rep["repairs"]:
+            print(f"  ✗ #V6-N4: строк с битым CRC на диске: {rep['repairs']} — дописаны целые копии")
         for w in rep["warnings"]:
             print(f"  ⚠ {w}")
         if rep["dups"]:
@@ -696,7 +714,8 @@ class Stitcher:
         if not ctx["confirmed"] and ctx["hdr"].get("kind") == "segment":
             self.state["unconfirmed_total"] = int(self.state.get("unconfirmed_total", 0)) + 1
         return {"confirmed": ctx["confirmed"], "missing": rep["missing"], "board_lost": rep["board_lost"],
-                "dups": rep["dups"], "conflicts": rep["conflicts"], "reorders": rep["reorders"]}
+                "dups": rep["dups"], "conflicts": rep["conflicts"], "reorders": rep["reorders"],
+                "repairs": rep["repairs"]}
     def _truncate_orphan_tail(self, stride, name):
         """#DATA-8 (находка Codeaudit P2, 2026-08-17): срезать неполную строку в
         хвосте файла шва ДО дозаписи. Откат по OSError покрывает только сбои,
@@ -888,6 +907,13 @@ def fetch_one_stitch(host, stitcher, seg, token):
     stitcher.clear_sizemismatch(name)
 
     if stitcher.ingest_confirmed(name, seg_digest(blob)):
+        try:
+            check = getattr(stitcher, "_confirmed_intact", None)   # #V6-N4A (у подставных сшивателей метода нет)
+            intact = check(name, blob) if check else True
+        except (ValueError, OSError) as e:
+            return f"error:stitch:{e}", 0, None, None
+        if not intact:
+            return "held:disk_copy_bad", 0, None, None
         rows, gap, diag = 0, None, None       # тот же самый сегмент: строки уже в шве
     else:
         try:
@@ -901,6 +927,8 @@ def fetch_one_stitch(host, stitcher, seg, token):
     # оставался единственным на диске. Проверяются ОБА источника: diag свежей
     # вшивки И флаг в state — иначе удержание жило бы ровно один проход
     # (находка Codeaudit P1: на 2-м проходе diag=None, ack уходил).
+    if diag and diag.get("disk_bad"):   # #V6-N4A
+        return "held:disk_copy_bad", rows, gap, diag
     if (diag and diag.get("crc_bad")) or stitcher.ingest_crc_bad(name):
         return "held:crc_bad", rows, gap, diag
     try:
