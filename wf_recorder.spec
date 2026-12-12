@@ -12,7 +12,7 @@ a = Analysis(
     ['wf_recorder_app.py'],
     pathex=['.'],
     binaries=[],
-    datas=[('wf_recorder.ico', '.')],
+    datas=[('wf_recorder.ico', '.'), ('THIRD_PARTY_NOTICES.md', '.')],
     hiddenimports=['wf_pull_client', 'wf_safe', 'wf_extras', 'wf_chain', 'wf_v6', 'wf_ledger', '_version'],
     hookspath=[],
     hooksconfig={},

@@ -1,6 +1,6 @@
 # Third-party notices / Сторонние компоненты
 
-wf-recorder uses only the Python standard library. The Windows release build bundles the Python runtime, Tcl/Tk (tkinter), OpenSSL, libffi, zlib and related libraries that ship with CPython; their notices are in the Python license text below.
+wf-recorder uses only the Python standard library. The Windows release build bundles the Python runtime, Tcl/Tk (tkinter), OpenSSL, libffi, zlib and related libraries that ship with CPython; the license notices shipped with CPython are reproduced below. zlib (https://zlib.net/zlib_license.html), liblzma (https://tukaani.org/xz/), libmpdec (https://www.bytereef.org/mpdecimal/) and expat (https://libexpat.github.io/) are distributed under their own permissive licenses.
 
 wf-recorder использует только стандартную библиотеку Python. В сборку для Windows входят среда Python, Tcl/Tk, OpenSSL, libffi, zlib и другие библиотеки из поставки CPython.
 
