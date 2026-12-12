@@ -1,5 +1,9 @@
 # wf_recorder — рекордер спектрограмм AtomSpectra
 
+> **Unofficial project.** Not affiliated with, endorsed, sponsored or approved by the manufacturers or rights holders of the products mentioned here (AtomSpectra). Their names are used only to identify compatibility.
+>
+> **Неофициальный проект.** Не связан с производителями и правообладателями упомянутых продуктов (AtomSpectra), не одобрен и не спонсирован ими. Названия используются только для указания совместимости.
+
 Настольная программа (Windows) для непрерывной **записи водопада** (спектрограммы)
 с WiFi-шлюза гамма-спектрометра **AtomSpectra** на ESP32-S3.
 
